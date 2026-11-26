@@ -1,0 +1,849 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Clock Room · AR</title>
+
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+      "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/",
+      "mindar-image-three": "https://cdn.jsdelivr.net/npm/mind-ar@1.2.5/dist/mindar-image-three.prod.js"
+    }
+  }
+  </script>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      background: #000;
+      overflow: hidden;
+      font-family: sans-serif;
+    }
+
+    #container {
+      width: 100vw;
+      height: 100dvh;
+      position: relative;
+    }
+
+    #status {
+      position: fixed;
+      top: 15px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 10;
+      padding: 10px 16px;
+      color: white;
+      background: #222c;
+      border-radius: 20px;
+      font-size: 13px;
+      white-space: nowrap;
+      pointer-events: none;
+    }
+
+    #touchArea {
+      position: fixed;
+      inset: 0;
+      z-index: 5;
+      touch-action: none;
+      background: transparent;
+    }
+
+    #startButton {
+      display: none;
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      z-index: 20;
+      padding: 16px 26px;
+      border: 0;
+      border-radius: 12px;
+      background: white;
+      font-size: 17px;
+    }
+
+    #soundButton {
+      display: none;
+      position: fixed;
+      top: max(12px, env(safe-area-inset-top));
+      right: 12px;
+      z-index: 16;
+      padding: 10px 18px;
+      border: 0;
+      border-radius: 20px;
+      background: white;
+      color: #222;
+      font-size: 14px;
+      font-weight: bold;
+      touch-action: manipulation;
+    }
+
+    #controls {
+      position: fixed;
+      bottom: max(16px, env(safe-area-inset-bottom));
+      left: 0;
+      right: 0;
+      z-index: 15;
+      display: flex;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 8px;
+      padding: 0 12px;
+    }
+
+    #controls[hidden] { display: none; }
+
+    #seek {
+      width: min(100%, 240px);
+      accent-color: #76162b;
+    }
+
+    #controls button {
+      padding: 10px 16px;
+      border: 0;
+      border-radius: 20px;
+      background: #34151f;
+      color: white;
+      font-size: 13px;
+      white-space: nowrap;
+      touch-action: manipulation;
+    }
+  </style>
+</head>
+
+<body>
+
+  <div id="container"></div>
+  <div id="touchArea"></div>
+
+  <div id="status" role="status">AR 준비 중...</div>
+
+  <button id="startButton">카메라 시작</button>
+  <button id="soundButton">소리 켜기</button>
+
+  <div id="controls" hidden>
+    <button id="playButton" type="button" disabled>일시정지</button>
+    <input id="seek" type="range" min="0" max="1000" value="0" aria-label="영상 재생 위치" disabled>
+    <button id="reset" type="button">배치 초기화</button>
+  </div>
+
+  <script type="module">
+
+    import * as THREE from "three";
+    import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+    import { MindARThree } from "mindar-image-three";
+
+    const status = document.getElementById("status");
+    const startButton = document.getElementById("startButton");
+    const soundButton = document.getElementById("soundButton");
+    const touchArea = document.getElementById("touchArea");
+    const controls = document.getElementById("controls");
+    const playButton = document.getElementById("playButton");
+    const seek = document.getElementById("seek");
+
+
+    // AR 초기 설정
+    const mindarThree = new MindARThree({
+      container: document.querySelector("#container"),
+      imageTargetSrc: "./targets.mind",
+      maxTrack: 1
+    });
+
+    const { renderer, scene, camera } = mindarThree;
+    const anchor = mindarThree.addAnchor(0);
+
+    // 전화기와 영상의 이동·회전·크기를 따로 조작합니다.
+    const modelMoveGroup = new THREE.Group();
+    const backgroundMoveGroup = new THREE.Group();
+    anchor.group.add(modelMoveGroup);
+    anchor.group.add(backgroundMoveGroup);
+
+
+    // 조명
+    scene.add(
+      new THREE.HemisphereLight(0xffffff, 0x444444, 1.5)
+    ); 
+    // 환경라이트, 수치가 밝기
+    const directionalLight = new THREE.DirectionalLight(
+      0xffffff, 2
+    );
+    
+    directionalLight.position.set(1, 2, 3);
+    scene.add(directionalLight);
+
+    // 타겟은 QR 하단 여백을 제외한 포스터 상단: x 0–1054, y 0–1364.
+    // 영상은 프레임 안쪽: x 62–992, y 256–1362. MindAR 평면은 타겟의 너비가 1.
+    const VIDEO_FILE = "./clock-room.mp4";
+    const MODEL_FILE = "./phone.glb";
+    const ART_WIDTH = 930 / 1054;
+    const ART_HEIGHT = 1106 / 1054;
+    const ART_CENTER_Y = (1364 / 2 - (256 + 1106 / 2)) / 1054;
+    const PHONE_SIZE = 0.46;
+    const phoneHome = new THREE.Vector3(0.59, -0.14, 0.23);
+    // GLB의 정면이 마커 법선(+Z)을 향하는 기준 자세입니다.
+    const phoneFrontRotation = new THREE.Euler(0, 0, 0);
+    modelMoveGroup.position.copy(phoneHome);
+
+    let modelRoot = null;
+    let initialFitScale = 1;
+    let modelFailed = false;
+    let videoReady = false;
+    let videoFailed = false;
+    let soundEnabled = false;
+    let wantsPlayback = true;
+    let backgroundMesh = null;
+    let targetVisible = false;
+    let started = false;
+    let starting = false;
+
+    const loader = new GLTFLoader();
+
+
+    const video = document.createElement("video");
+    video.src = VIDEO_FILE;
+    video.loop = true;
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = "auto";
+
+    function updateStatus() {
+      if (!started) return;
+      if (!targetVisible) {
+        status.textContent = "포스터를 카메라에 비춰주세요";
+      } else if (videoFailed || modelFailed) {
+        status.textContent = videoFailed ? "시계 영상을 불러올 수 없어요" : "전화기 모델을 불러올 수 없어요";
+      } else {
+        status.textContent = "";
+      }
+      status.hidden = !status.textContent;
+    }
+
+    function updateMediaButtons() {
+      controls.hidden = !targetVisible;
+      playButton.disabled = !videoReady || videoFailed;
+      seek.disabled = playButton.disabled;
+      playButton.textContent = video.paused ? "재생" : "일시정지";
+      soundButton.style.display = targetVisible && videoReady && !videoFailed ? "block" : "none";
+      soundButton.textContent = soundEnabled ? "소리 끄기" : "소리 켜기";
+    }
+
+    function playBackgroundVideo() {
+      if (!targetVisible || !videoReady || videoFailed || !wantsPlayback) return;
+      video.play().catch((error) => {
+        if (error.name !== "AbortError") updateMediaButtons();
+      });
+    }
+
+    function toggleVideoPlayback() {
+      if (!videoReady || videoFailed || !targetVisible) return;
+      wantsPlayback = video.paused;
+      if (wantsPlayback) playBackgroundVideo();
+      else video.pause();
+    }
+
+    video.addEventListener("loadedmetadata", () => {
+      if (videoReady || videoFailed) return;
+      const texture = new THREE.VideoTexture(video);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      const material = new THREE.MeshBasicMaterial({ map: texture, toneMapped: false });
+      backgroundMesh = new THREE.Mesh(new THREE.PlaneGeometry(ART_WIDTH, ART_HEIGHT), material);
+      backgroundMoveGroup.position.set(0, ART_CENTER_Y, 0);
+      backgroundMesh.visible = video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA;
+      backgroundMoveGroup.add(backgroundMesh);
+      videoReady = true;
+      updateMediaButtons();
+      playBackgroundVideo();
+    });
+
+    video.addEventListener("loadeddata", () => {
+      if (backgroundMesh) backgroundMesh.visible = true;
+    });
+    video.addEventListener("error", () => {
+      videoFailed = true;
+      if (backgroundMesh) backgroundMesh.visible = false;
+      updateMediaButtons();
+      updateStatus();
+    });
+    video.addEventListener("play", updateMediaButtons);
+    video.addEventListener("pause", updateMediaButtons);
+    video.addEventListener("timeupdate", () => {
+      if (video.duration > 0 && document.activeElement !== seek) {
+        seek.value = Math.round(video.currentTime / video.duration * 1000);
+      }
+    });
+
+    playButton.addEventListener("click", toggleVideoPlayback);
+    seek.addEventListener("input", () => {
+      if (video.duration > 0) video.currentTime = Number(seek.value) / 1000 * video.duration;
+    });
+    seek.addEventListener("pointerup", () => seek.blur());
+    soundButton.addEventListener("click", () => {
+      soundEnabled = !soundEnabled;
+      video.muted = !soundEnabled;
+      updateMediaButtons();
+      playBackgroundVideo();
+    });
+    video.load();
+
+    // GLB 3D 모델 로딩
+    loader.load(
+
+      MODEL_FILE,
+
+      (gltf) => {
+
+        const model = gltf.scene;
+
+        const box = new THREE.Box3().setFromObject(model);
+
+        const size = new THREE.Vector3();
+        const center = new THREE.Vector3();
+
+        box.getSize(size);
+        box.getCenter(center);
+
+        const maxDimension = Math.max(
+          size.x,
+          size.y,
+          size.z
+        );
+
+        if (!Number.isFinite(maxDimension) || maxDimension <= 0) {
+          modelFailed = true;
+          updateStatus();
+          return;
+        }
+
+        initialFitScale = PHONE_SIZE / maxDimension;
+
+        // 모델의 가운데를 기준으로 배치
+        model.position.set(
+          -center.x,
+          -center.y,
+          -center.z
+        );
+
+        // 크기 및 회전 조작 그룹
+        modelRoot = new THREE.Group();
+
+        modelRoot.scale.setScalar(initialFitScale);
+        modelRoot.rotation.copy(phoneFrontRotation);
+        modelRoot.add(model);
+
+        modelMoveGroup.add(modelRoot);
+
+      },
+
+      undefined,
+
+      (error) => {
+        modelFailed = true;
+        updateStatus();
+        console.error("전화기 모델 로딩 실패:", error);
+      }
+
+    );
+
+
+    anchor.onTargetFound = () => {
+      targetVisible = true;
+      updateMediaButtons();
+      playBackgroundVideo();
+      updateStatus();
+    };
+
+    anchor.onTargetLost = () => {
+      targetVisible = false;
+      video.pause();
+      activePointers.clear();
+      tapCandidate = false;
+      singleStartTarget = null;
+      dragHasPrev = false;
+      dragTargetGroup = null;
+      pinchStartDistance = 0;
+      updateMediaButtons();
+      updateStatus();
+    };
+
+
+    // 카메라 시작
+    async function startAR() {
+
+      if (started || starting) return;
+
+      starting = true;
+
+      status.hidden = false;
+      status.textContent = "카메라 권한 확인 중...";
+      startButton.style.display = "none";
+
+      try {
+
+        await mindarThree.start();
+
+        started = true;
+        starting = false;
+
+        renderer.setAnimationLoop(() => {
+          renderer.render(scene, camera);
+        });
+
+        updateStatus();
+
+      } catch (error) {
+
+        console.error("AR 시작 오류:", error);
+
+        starting = false;
+
+        status.textContent = "카메라 권한과 마커 파일을 확인해주세요";
+        startButton.style.display = "block";
+
+      }
+
+    }
+
+    startButton.addEventListener("click", startAR);
+
+
+    // 초기화
+    document.getElementById("reset").addEventListener("click", () => {
+
+      // 이동한 위치 초기화 (모델/배경 모두, 모델이 없어도 영상 위치는 초기화)
+      modelMoveGroup.position.copy(phoneHome);
+      backgroundMoveGroup.position.set(0, ART_CENTER_Y, 0);
+
+      // 영상 크기도 초기화
+      backgroundMoveGroup.scale.set(1, 1, 1);
+
+      if (!modelRoot) return;
+
+      modelRoot.scale.setScalar(initialFitScale);
+      modelRoot.rotation.copy(phoneFrontRotation);
+
+    });
+
+
+    // 한 손가락 회전
+   // 두 손가락 확대 / 축소 + 위치 이동
+    const activePointers = new Map();
+
+    let previousX = 0;
+    let previousY = 0;
+
+    let pinchStartDistance = 0;
+    let pinchStartScale = 1;
+
+    const ROTATION_SPEED = 0.01;
+
+    // 영상 두드리기(탭) 판정 기준
+    const TAP_MOVE_LIMIT = 10;   // px: 이 이상 움직이면 탭이 아님
+    const TAP_MAX_TIME = 400;    // ms: 이 시간 안에 손을 떼야 탭
+
+    // 영상 위 드래그 시 재생 위치 이동량
+    // 1 = 화면 가로 전체를 드래그하면 영상 전체 길이만큼 이동
+    // 0.25 = 화면 가로 전체를 드래그하면 영상 길이의 25%만큼 이동 (값이 작을수록 둔해짐)
+    const SEEK_SCREEN_WIDTH_RATIO = 0.25;
+
+    // 한 손가락 터치 상태
+    let singleStartTarget = null;   // 터치 시작 지점의 대상 ("model" / "background" / null)
+    let tapCandidate = false;
+    let tapStartX = 0;
+    let tapStartY = 0;
+    let tapStartTime = 0;
+
+    function getPinchDistance() {
+
+      const points = Array.from(activePointers.values());
+
+      if (points.length < 2) return 0;
+
+      const dx = points[0].x - points[1].x;
+      const dy = points[0].y - points[1].y;
+
+      return Math.sqrt(dx * dx + dy * dy);
+
+    }
+
+    // 두 손가락 중간점 (화면 좌표)
+    function getPinchMidpoint() {
+
+      const points = Array.from(activePointers.values());
+
+      if (points.length < 2) return null;
+
+      return {
+        x: (points[0].x + points[1].x) / 2,
+        y: (points[0].y + points[1].y) / 2
+      };
+
+    }
+
+    // 화면 좌표 -> 마커 
+    // 카메라 광선이 마커와 만나는 지점을 사용합니다.
+    const dragRaycaster = new THREE.Raycaster();
+    const dragPlane = new THREE.Plane();
+    const dragNdc = new THREE.Vector2();
+    const dragPlaneNormal = new THREE.Vector3();
+    const dragPlanePoint = new THREE.Vector3();
+    const dragHitPoint = new THREE.Vector3();
+
+    // 화면 좌표에서 카메라 광선 생성
+    function setRayFromScreen(clientX, clientY) {
+
+      const rect = renderer.domElement.getBoundingClientRect();
+
+      if (!rect.width || !rect.height) return false;
+
+      dragNdc.set(
+        ((clientX - rect.left) / rect.width) * 2 - 1,
+        -((clientY - rect.top) / rect.height) * 2 + 1
+      );
+
+      camera.updateMatrixWorld();
+      camera.projectionMatrixInverse
+        .copy(camera.projectionMatrix)
+        .invert();
+
+      dragRaycaster.setFromCamera(dragNdc, camera);
+
+      anchor.group.updateMatrixWorld(true);
+
+      return true;
+
+    }
+
+    function screenToAnchorLocal(clientX, clientY, out) {
+
+      if (!setRayFromScreen(clientX, clientY)) return false;
+
+      dragPlaneNormal
+        .set(0, 0, 1)
+        .transformDirection(anchor.group.matrixWorld);
+
+      dragPlanePoint.setFromMatrixPosition(anchor.group.matrixWorld);
+
+      dragPlane.setFromNormalAndCoplanarPoint(
+        dragPlaneNormal,
+        dragPlanePoint
+      );
+
+      if (!dragRaycaster.ray.intersectPlane(dragPlane, dragHitPoint)) {
+        return false;
+      }
+
+      out.copy(dragHitPoint);
+      anchor.group.worldToLocal(out);
+
+      return true;
+
+    }
+
+    // 두 손가락 이동 상태
+    const dragPrevLocal = new THREE.Vector3();
+    const dragCurrLocal = new THREE.Vector3();
+    let dragHasPrev = false;
+    let dragTargetGroup = null;
+
+    // 전화기가 가리고 있는 곳에서는 전화기를 먼저 조작합니다.
+    function pickTargetAtPoint(clientX, clientY) {
+
+      if (!setRayFromScreen(clientX, clientY)) return null;
+
+      if (modelRoot) {
+
+        const modelHits = dragRaycaster.intersectObject(
+          modelMoveGroup,
+          true
+        );
+
+        if (modelHits.length > 0) return "model";
+
+      }
+
+      if (backgroundMesh?.visible) {
+
+        const backgroundHits = dragRaycaster.intersectObject(
+          backgroundMesh,
+          false
+        );
+
+        if (backgroundHits.length > 0) return "background";
+
+      }
+
+      return null;
+
+    }
+
+    // 두 손가락이 "모두" 같은 대상 위에 있을 때만 그 대상 반환
+    // 한 손가락씩 서로 다른 대상 위이거나, 하나라도 대상 밖이면 이동 안 함
+    function pickDragTarget() {
+
+      const points = Array.from(activePointers.values());
+
+      if (points.length < 2) return null;
+
+      const first = pickTargetAtPoint(points[0].x, points[0].y);
+      const second = pickTargetAtPoint(points[1].x, points[1].y);
+
+      if (!first || first !== second) return null;
+
+      if (first === "model") return modelMoveGroup;
+
+      return backgroundMoveGroup;
+
+    }
+
+    touchArea.addEventListener("pointerdown", (e) => {
+
+      // 전화기가 아직 로딩 중에도 영상은 조작할 수 있습니다.
+      if (!targetVisible) return;
+
+      e.preventDefault();
+
+      activePointers.set(e.pointerId, {
+        x: e.clientX,
+        y: e.clientY
+      });
+
+      touchArea.setPointerCapture(e.pointerId);
+
+      if (activePointers.size === 1) {
+
+        previousX = e.clientX;
+        previousY = e.clientY;
+
+        // 터치 시작 지점의 대상 판별 및 탭 판정 시작
+        singleStartTarget = pickTargetAtPoint(e.clientX, e.clientY);
+
+        tapCandidate = true;
+        tapStartX = e.clientX;
+        tapStartY = e.clientY;
+        tapStartTime = performance.now();
+
+      }
+
+      if (activePointers.size === 2) {
+
+        // 두 손가락이 되면 영상 탭 / 영상 재생 위치 이동 해제
+        singleStartTarget = null;
+        tapCandidate = false;
+
+        pinchStartDistance = getPinchDistance();
+
+        // 두 손가락 이동 시작 기준점
+        const mid = getPinchMidpoint();
+
+        // 두 손가락이 닿은 대상 판별 후, 대상이 있을 때만 이동 기준점 설정
+        dragTargetGroup = pickDragTarget();
+
+        // 핀치 시작 크기: 선택된 대상의 현재 크기
+        if (dragTargetGroup === modelMoveGroup && modelRoot) {
+          pinchStartScale = modelRoot.scale.x;
+        } else if (dragTargetGroup === backgroundMoveGroup) {
+          pinchStartScale = backgroundMoveGroup.scale.x;
+        } else {
+          pinchStartScale = 1;
+        }
+
+        dragHasPrev = (mid && dragTargetGroup)
+          ? screenToAnchorLocal(mid.x, mid.y, dragPrevLocal)
+          : false;
+
+      }
+
+    });
+
+    touchArea.addEventListener("pointermove", (e) => {
+
+      if (!activePointers.has(e.pointerId)) return;
+
+      e.preventDefault();
+
+      activePointers.set(e.pointerId, {
+        x: e.clientX,
+        y: e.clientY
+      });
+
+      // 한 손가락: 영상 위에서 시작했으면 재생 위치 이동, 아니면 회전
+      if (activePointers.size === 1) {
+
+        // 일정 거리 이상 움직이면 탭이 아님
+        if (tapCandidate) {
+
+          const movedX = e.clientX - tapStartX;
+          const movedY = e.clientY - tapStartY;
+
+          if (Math.sqrt(movedX * movedX + movedY * movedY) > TAP_MOVE_LIMIT) {
+            tapCandidate = false;
+          }
+
+        }
+
+        if (singleStartTarget === "background") {
+
+          // 영상 재생 위치 앞뒤 이동 
+          if (
+            !tapCandidate &&
+            video &&
+            videoReady &&
+            !videoFailed &&
+            Number.isFinite(video.duration) &&
+            video.duration > 0
+          ) {
+
+            const deltaX = e.clientX - previousX;
+
+            const seekSeconds =
+              (deltaX / window.innerWidth) *
+              video.duration *
+              SEEK_SCREEN_WIDTH_RATIO;
+
+            video.currentTime = THREE.MathUtils.clamp(
+              video.currentTime + seekSeconds,
+              0,
+              video.duration
+            );
+
+          }
+
+          previousX = e.clientX;
+          previousY = e.clientY;
+
+        } else if (singleStartTarget === "model" && modelRoot && !tapCandidate) {
+
+          const deltaX = e.clientX - previousX;
+          const deltaY = e.clientY - previousY;
+
+          modelRoot.rotation.y += deltaX * ROTATION_SPEED;
+          modelRoot.rotation.x += deltaY * ROTATION_SPEED;
+
+          previousX = e.clientX;
+          previousY = e.clientY;
+
+        }
+
+      }
+
+      // 두 손가락: 확대 / 축소 + 위치 이동
+      else if (activePointers.size === 2) {
+
+        // 확대 / 축소
+        if (dragTargetGroup && pinchStartDistance > 0) {
+
+          const currentDistance = getPinchDistance();
+
+          const scaleRatio = currentDistance / pinchStartDistance;
+
+          const newScale = pinchStartScale * scaleRatio;
+
+          if (dragTargetGroup === modelMoveGroup && modelRoot) {
+
+            // 오브젝트: 기존과 동일한 범위
+            const clampedScale = THREE.MathUtils.clamp(
+              newScale,
+              initialFitScale * 0.1,
+              initialFitScale * 10
+            );
+
+            modelRoot.scale.setScalar(clampedScale);
+
+          } else if (dragTargetGroup === backgroundMoveGroup) {
+
+            // 영상: 초기 크기(1) 기준 
+            const clampedScale = THREE.MathUtils.clamp(
+              newScale,
+              0.1,
+              10
+            );
+
+            backgroundMoveGroup.scale.setScalar(clampedScale);
+
+          }
+
+        }
+
+        // 위치 이동: 두 손가락 중간점이 움직인 만큼, 처음 닿은 대상만 이동
+        const mid = getPinchMidpoint();
+
+        if (mid && dragTargetGroup) {
+
+          if (!dragHasPrev) {
+
+            dragHasPrev = screenToAnchorLocal(mid.x, mid.y, dragPrevLocal);
+
+          } else if (screenToAnchorLocal(mid.x, mid.y, dragCurrLocal)) {
+
+            dragTargetGroup.position.x += dragCurrLocal.x - dragPrevLocal.x;
+            dragTargetGroup.position.y += dragCurrLocal.y - dragPrevLocal.y;
+
+            dragPrevLocal.copy(dragCurrLocal);
+
+          }
+
+        }
+
+      }
+
+    });
+
+    function stopPointer(e) {
+
+      if (!activePointers.has(e.pointerId)) return;
+
+      // 영상 위를 한 손가락으로 톡 두드리면 재생 / 일시정지
+      if (
+        e.type === "pointerup" &&
+        activePointers.size === 1 &&
+        tapCandidate &&
+        singleStartTarget === "background" &&
+        performance.now() - tapStartTime < TAP_MAX_TIME
+      ) {
+        toggleVideoPlayback();
+      }
+
+      tapCandidate = false;
+      singleStartTarget = null;
+
+      activePointers.delete(e.pointerId);
+
+      // 두 손가락 상태가 끝나면 이동 기준점 및 대상 해제
+      dragHasPrev = false;
+      dragTargetGroup = null;
+
+      // 손가락을 떼면 상단 상태 문구 원복
+      updateStatus();
+
+      if (activePointers.size === 1) {
+
+        const remaining = Array.from(activePointers.values())[0];
+
+        previousX = remaining.x;
+        previousY = remaining.y;
+
+      } else if (activePointers.size === 0) {
+
+        pinchStartDistance = 0;
+
+      }
+
+    }
+
+    touchArea.addEventListener("pointerup", stopPointer);
+    touchArea.addEventListener("pointercancel", stopPointer);
+    touchArea.addEventListener("lostpointercapture", stopPointer);
+
+    startAR();
+
+  </script>
+
+</body>
+</html>
